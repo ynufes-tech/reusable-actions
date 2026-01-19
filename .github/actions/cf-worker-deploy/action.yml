@@ -49,6 +49,10 @@ inputs:
     description: "Optional: release tag to expose to build"
     required: false
     default: ""
+outputs:
+  deployment-url:
+    description: "The URL of the deployed Worker"
+    value: ${{ steps.deploy.outputs.deployment-url }}
 runs:
   using: "composite"
   steps:
@@ -88,6 +92,7 @@ runs:
         cat wrangler.toml
         echo "-------------------------"
     - name: Deploy
+      id: deploy
       uses: cloudflare/wrangler-action@v3
       with:
         apiToken: ${{ inputs.cloudflare_api_token }}
