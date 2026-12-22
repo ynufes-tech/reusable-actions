@@ -1,0 +1,14 @@
+name: Test remediation
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - run: |
+          yq -r '.jobs.repair.steps[-1].run' .github/workflows/audit-repair.yml > "$RUNNER_TEMP/repair.py"
+          PYTHONPATH="$RUNNER_TEMP" python3 .github/test-repair.py

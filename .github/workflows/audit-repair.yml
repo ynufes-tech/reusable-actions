@@ -1,0 +1,158 @@
+name: Repair pnpm audit findings
+on:
+  workflow_call:
+    inputs:
+      fallback-pnpm:
+        type: string
+        default: ''
+permissions:
+  contents: write
+jobs:
+  repair:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: pnpm-audit-repair
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: ${{ inputs.fallback-pnpm }}
+      - name: Audit, repair and stage a signed candidate
+        shell: python
+        env:
+          PUBLISH: 'true'
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          """Run in an isolated directory containing only the site's dependency files."""
+          import base64
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+
+          files = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']
+
+
+          def snapshot():
+              return {f: Path(f).read_bytes() for f in files if Path(f).is_file()}
+
+
+          def restore(state):
+              for f in files:
+                  if f in state:
+                      Path(f).write_bytes(state[f])
+                  else:
+                      Path(f).unlink(missing_ok=True)
+
+
+          def run(*args):
+              return subprocess.run(['pnpm', *args], capture_output=True, timeout=240,
+                                    env={**{k:v for k,v in os.environ.items() if k not in ('GH_TOKEN','GITHUB_TOKEN')}, 'npm_config_ignore_scripts': 'true'})
+
+
+          def audit():
+              result = run('audit', '--json')
+              data = json.loads(result.stdout)
+              counts = data['metadata']['vulnerabilities']
+              count = sum(counts.values())
+              names = sorted({a['module_name'] for a in data['advisories'].values()})
+              if result.returncode != int(count > 0) or bool(names) != bool(count):
+                  raise RuntimeError('Incomplete audit response')
+              if not all(re.fullmatch(r'(?:@[\w.-]+/)?[\w.-]+', n) and not n.startswith('-') for n in names):
+                  raise ValueError('Unexpected package name')
+              return count, names
+
+
+          def repair():
+              baseline = best = snapshot()
+              before, names = audit()
+              minimum, remaining = before, names
+              print('Initial findings', before, names, flush=True)
+              if not before:
+                  return
+              install = ['install', '--lockfile-only', '--ignore-scripts']
+              update = ['update', '--lockfile-only', '--ignore-scripts', '--depth', 'Infinity']
+              def attempt(commands):
+                  nonlocal best, minimum, remaining
+                  restore(best)
+                  for command in commands:
+                      if run(*command).returncode:
+                          print('Could not apply', command[0])
+                          return
+                  count, packages = audit()
+                  if count < minimum and not run(*install, '--frozen-lockfile', '--offline').returncode:
+                      best, minimum, remaining = snapshot(), count, packages
+              attempt([update + names])
+              if minimum:
+                  for name in remaining[:30]:
+                      if minimum:
+                          attempt([update + [name]])
+              if minimum:
+                  attempt([['audit', '--fix'], install])
+              restore(best)
+              print('Remaining findings', minimum, remaining, flush=True)
+              if minimum == before:
+                  raise RuntimeError('Manual dependency changes needed')
+              if os.getenv('PUBLISH') == 'true':
+                  publish(baseline, best, before, minimum)
+              if minimum:
+                  raise RuntimeError('Partial repair published for review')
+
+
+          def api(endpoint, data=None):
+              cmd = ['gh', 'api', endpoint]
+              if data is not None:
+                  cmd += ['--input', '-']
+              return json.loads(subprocess.check_output(cmd, input=json.dumps(data).encode()))
+
+
+          def publish(baseline, best, before, after):
+              repo, base = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA']
+              root = f'repos/{repo}'
+              branch = 'automation/audit-candidate'
+              ref = f'heads/{branch}'
+              if api(f'{root}/git/ref/heads/main')['object']['sha'] != base:
+                  raise RuntimeError('Superseded main')
+              additions = [{'path': f, 'contents': base64.b64encode(value).decode()}
+                           for f, value in best.items() if baseline.get(f) != value]
+              refs = api(f'{root}/git/matching-refs/{ref}')
+              current = next((r['object']['sha'] for r in refs if r['ref'] == 'refs/'+ref), None)
+              title = f'pnpm audit {before} to {after}'
+              if current and current != base:
+                  previous = api(f'{root}/commits/{current}')
+                  if (previous['parents'][0]['sha'] == base and previous['commit']['message'] == title
+                          and {f['filename'] for f in previous['files']} == {a['path'] for a in additions}
+                          and all(api(f"{root}/contents/{a['path']}?ref={current}")['content'].replace('\n','') == a['contents']
+                                  for a in additions)):
+                      print('Candidate unchanged')
+                      return
+                  subprocess.run(['gh','api','-X','PATCH',f'{root}/git/refs/{ref}',
+                                  '-f','sha='+base,'-F','force=true','--silent'],check=True)
+              elif not current:
+                  api(f'{root}/git/refs', {'ref': 'refs/'+ref, 'sha': base})
+              query = """mutation($input:CreateCommitOnBranchInput!) {
+                createCommitOnBranch(input:$input) { commit { oid } }
+              }"""
+              result = api('graphql', {'query':query, 'variables':{'input':{
+                  'branch':{'repositoryNameWithOwner':repo, 'branchName':branch},
+                  'expectedHeadOid':base, 'message':{'headline':title},
+                  'fileChanges':{'additions':additions}}}})
+              print('Staged signed candidate', result['data']['createCommitOnBranch']['commit']['oid'])
+
+
+          if __name__ == '__main__':
+              original = snapshot()
+              with tempfile.TemporaryDirectory() as work:
+                  os.chdir(work)
+                  restore(original)
+                  repair()
