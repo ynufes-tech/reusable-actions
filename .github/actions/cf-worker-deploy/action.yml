@@ -57,11 +57,11 @@ runs:
   using: "composite"
   steps:
     - name: Setup pnpm
-      uses: pnpm/action-setup@v4
+      uses: pnpm/action-setup@v6
       with:
         run_install: false
     - name: Setup Node
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7
       with:
         node-version: ${{ inputs.node_version }}
         cache: pnpm
@@ -93,6 +93,6 @@ runs:
         echo "-------------------------"
     - name: Deploy
       id: deploy
-      uses: cloudflare/wrangler-action@v3
+      uses: cloudflare/wrangler-action@v4
       with:
         apiToken: ${{ inputs.cloudflare_api_token }}
